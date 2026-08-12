@@ -8,6 +8,67 @@ branches and tags are imported in a meaningful way, and that the code checked
 into master ends up being what's currently in your svn trunk rather than
 whichever svn branch your last commit was in.
 
+About this fork
+---------------
+
+This is a fork of [nirvdrum/svn2git](https://github.com/nirvdrum/svn2git), whose
+last commit was in October 2016. On a current Ruby 3.x and a current git, the
+original no longer runs: it fails at load time, and if you get past that it
+aborts partway through a migration. This fork exists to fix exactly that — it is
+a repair, not a rewrite, and deliberately keeps the original behaviour, CLI and
+code structure intact.
+
+Target platform is Linux/WSL. The command construction still assumes a POSIX
+shell, so running natively on Windows `cmd.exe` is out of scope.
+
+### What changed and why
+
+**Ruby 3.x compatibility**
+
+* Removed `require 'thread'`. That stub library no longer ships with Ruby, so
+  the file raised `LoadError` on require — svn2git failed before doing anything
+  at all. `Thread` and `Queue` are built in, so nothing was lost.
+* `File.exists?` → `File.exist?`. The plural alias was deprecated for years and
+  is gone in current Ruby, which broke the lookup of the default authors file.
+
+**git compatibility**
+
+* **`--password` is no longer passed to `git svn init`.** `git svn` has never had
+  a `--password` option, so any migration against a password-protected repo died
+  immediately with `Unknown option: password`. The flag is still accepted, so
+  existing scripts don't break on an unknown argument, but it now prints a
+  warning and is otherwise ignored. Authenticate once with `svn info --username
+  ...` to populate the svn credential cache, or answer git-svn's prompt.
+* **The default branch is no longer hardcoded to `master`.** Since git 2.28
+  `init.defaultBranch` is configurable and is commonly set to `main`. The old
+  code ran `git branch -D master` with the "abort on error" flag set, so on any
+  such setup the migration blew up during `fix_trunk` after the fetch had already
+  completed. The name is now read from git config, and the delete is best-effort.
+* `git branch -l` → `git branch --list`. Before git 2.22, `-l` meant
+  `--create-reflog`, so on older gits this silently did the wrong thing.
+
+**Sub-process handling (`run_command`)**
+
+* The STDIN pass-through thread called `stdin.puts`, but no such variable existed
+  in that scope. It raised `NameError` inside a thread, where Ruby swallows it by
+  default — so anything you typed at a git-svn credential prompt silently went
+  nowhere and the migration appeared to hang. The pipe is now opened read-write
+  and written to directly, tolerating a broken pipe if the sub-process has
+  already exited.
+* `$stdin.gets.chomp` raised `NoMethodError` at EOF, which is the normal case
+  whenever svn2git runs non-interactively (CI, piped input).
+
+### Known limitations
+
+* The `Rakefile` still depends on [jeweler](https://github.com/technicalpickles/jeweler),
+  which is unmaintained and does not build on modern Ruby, and the gemspec is
+  still the jeweler-generated one with no `required_ruby_version`. `rake test`
+  works (the `require` is guarded), but the packaging tasks do not. Fixing the
+  build system was out of scope for this pass.
+* `default_branch` reads the global `init.defaultBranch`. When using `--rebase`
+  against an older repository, that value may not match the branch the repo was
+  actually created with.
+
 Examples
 --------
 
