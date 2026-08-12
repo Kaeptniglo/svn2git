@@ -1,7 +1,6 @@
 require 'optparse'
 require 'pp'
 require 'timeout'
-require 'thread'
 
 module Svn2Git
   DEFAULT_AUTHORS_FILE = "~/.svn2git/authors"
@@ -55,7 +54,7 @@ module Svn2Git
       options[:password] = nil
       options[:rebasebranch] = false
 
-      if File.exists?(File.expand_path(DEFAULT_AUTHORS_FILE))
+      if File.exist?(File.expand_path(DEFAULT_AUTHORS_FILE))
         options[:authors] = DEFAULT_AUTHORS_FILE
       end
 
@@ -75,7 +74,7 @@ module Svn2Git
           options[:username] = username
         end
 
-        opts.on('--password PASSWORD', 'Password for transports that need it (http(s), svn)') do |password|
+        opts.on('--password PASSWORD', 'Deprecated: git-svn has no --password option; cache credentials with svn instead') do |password|
           options[:password] = password
         end
 
@@ -183,7 +182,7 @@ module Svn2Git
         # Non-standard repository layout.  The repository root is effectively 'trunk.'
         cmd = "git svn init --prefix=svn/ "
         cmd += "--username='#{username}' " unless username.nil?
-        cmd += "--password='#{password}' " unless password.nil?
+        warn_about_password unless password.nil?
         cmd += "--no-metadata " unless metadata
         if nominimizeurl
           cmd += "--no-minimize-url "
@@ -196,7 +195,7 @@ module Svn2Git
 
         # Add each component to the command that was passed as an argument.
         cmd += "--username='#{username}' " unless username.nil?
-        cmd += "--password='#{password}' " unless password.nil?
+        warn_about_password unless password.nil?
         cmd += "--no-metadata " unless metadata
         if nominimizeurl
           cmd += "--no-minimize-url "
@@ -252,7 +251,7 @@ module Svn2Git
     def get_branches
       # Get the list of local and remote branches, taking care to ignore console color codes and ignoring the
       # '*' character used to indicate the currently selected branch.
-      @local = run_command("git branch -l --no-color").split(/\n/).collect{ |b| b.gsub(/\*/,'').strip }
+      @local = run_command("git branch --list --no-color").split(/\n/).collect{ |b| b.gsub(/\*/,'').strip }
       @remote = run_command("git branch -r --no-color").split(/\n/).collect{ |b| b.gsub(/\*/,'').strip }
 
       # Tags are remote branches that start with "tags/".
@@ -337,7 +336,7 @@ module Svn2Git
         branch = branch.gsub(/^svn\//,'').strip
         if @options[:rebase] && (@local.include?(branch) || branch == 'trunk')
            lbranch = branch
-           lbranch = 'master' if branch == 'trunk'
+           lbranch = default_branch if branch == 'trunk'
            run_command("git checkout -f \"#{lbranch}\"")
            run_command("git rebase \"remotes/svn/#{branch}\"")
            next
@@ -381,11 +380,33 @@ module Svn2Git
       trunk = @remote.find { |b| b.strip == 'trunk' }
       if trunk && ! @options[:rebase]
         run_command("git checkout svn/trunk")
-        run_command("git branch -D master")
-        run_command("git checkout -f -b master")
+        # The branch git created at init time may not exist yet (no commits) or may
+        # be named something other than what we're about to create, so deleting it
+        # is best-effort and must not abort the migration.
+        run_command("git branch -D #{default_branch}", false)
+        run_command("git checkout -f -b #{default_branch}")
       else
-        run_command("git checkout -f master")
+        run_command("git checkout -f #{default_branch}")
       end
+    end
+
+    # Since git 2.28 the branch created by `git init` is configurable and many setups
+    # use 'main'.  git-svn maps SVN's trunk onto whatever that branch is called, so we
+    # have to ask git rather than assuming 'master'.
+    def default_branch
+      @default_branch ||= begin
+        configured = run_command('git config --get init.defaultBranch', false).strip
+        configured.empty? ? 'master' : configured
+      end
+    end
+
+    def warn_about_password
+      warn '*' * 68
+      warn 'svn2git warning: git-svn does not accept a --password option, so the'
+      warn 'value passed to --password is ignored.  Authenticate once with'
+      warn '`svn checkout` (or `svn info`) to populate the SVN credential cache,'
+      warn 'or answer the prompt git-svn shows during the fetch.'
+      warn '*' * 68
     end
 
     def optimize_repos
@@ -402,15 +423,20 @@ module Svn2Git
       # for input and place any received values on a queue for consumption by a pass-through thread that will forward
       # the contents to the underlying sub-process's stdin pipe.
       @stdin_thread ||= Thread.new do
-        loop { @stdin_queue << $stdin.gets.chomp }
+        # gets returns nil at EOF, which is the normal case when svn2git runs non-interactively
+        # (CI, piped input).  Bail out instead of blowing up on nil.chomp.
+        while (line = $stdin.gets)
+          @stdin_queue << line.chomp
+        end
       end
 
       # Open4 forks, which JRuby doesn't support.  But JRuby added a popen4-compatible method on the IO class,
-      # so we can use that instead.
-      IO.popen("2>&1 #{cmd}") do |output|
+      # so we can use that instead.  The pipe is opened read-write so that the pass-through thread below has
+      # somewhere to forward the user's input to; in read-only mode writing raises IOError.
+      IO.popen("2>&1 #{cmd}", 'r+') do |io|
         threads = []
 
-        threads << Thread.new(output) do |output|
+        threads << Thread.new(io) do |output|
           # git-svn seems to do all of its prompting for user input via STDERR.  When it prompts for input, it will
           # not terminate the line with a newline character, so we can't split the input up by newline.  It will,
           # however, use a space to separate the user input from the prompt.  So we split on word boundaries here
@@ -435,8 +461,14 @@ module Svn2Git
             # nil is our cue to stop looping (pun intended).
             break if user_reply.nil?
 
-            stdin.puts user_reply
-            stdin.close
+            # The sub-process may have already exited by the time the user hits enter, so a
+            # broken pipe here is expected rather than exceptional.
+            begin
+              io.puts user_reply
+              io.flush
+            rescue Errno::EPIPE, IOError
+              break
+            end
           end
         end
 

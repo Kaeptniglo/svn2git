@@ -118,9 +118,15 @@ one of them.
 
         $ svn2git http://svn.example.com/path/to/repo --username <<user_with_perms>>
 
-If this doesn't cooperate and you need to specify a password on the command-line:
+There is no way to supply the password on the command-line: `git svn` has no `--password`
+option, so the `--password` flag is deprecated and ignored (it used to make `git svn init`
+abort with `Unknown option: password`). Instead, authenticate once so that svn caches the
+credentials, then run svn2git:
 
-        $ svn2git http://svn.example.com/path/to/repo --username <<user_with_perms>> --password <<password>>
+        $ svn info --username <<user_with_perms>> http://svn.example.com/path/to/repo
+        $ svn2git http://svn.example.com/path/to/repo --username <<user_with_perms>>
+
+Alternatively, just answer the password prompt that git-svn shows during the fetch.
 
 8. You need to migrate starting at a specific svn revision number.
 
@@ -206,7 +212,7 @@ Options Reference
     Specific options:
             --rebase                     Instead of cloning a new project, rebase an existing one against SVN
             --username NAME              Username for transports that needs it (http(s), svn)
-            --password PASS              Password for transports that needs it (http(s), svn)
+            --password PASS              Deprecated: ignored, git-svn has no --password option
             --trunk TRUNK_PATH           Subpath to trunk from repository URL (default: trunk)
             --branches BRANCHES_PATH     Subpath to branches from repository URL (default: branches); can be used multiple times
             --tags TAGS_PATH             Subpath to tags from repository URL (default: tags); can be used multiple times
